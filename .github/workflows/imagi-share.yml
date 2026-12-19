@@ -1,0 +1,83 @@
+# Imagi：XやLINEで共有したときに、作品の絵とタイトルが出るようにする自動作業
+name: Imagi share pages
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: ImageMagick
+        run: which convert || (sudo apt-get update && sudo apt-get install -y imagemagick)
+      - uses: actions/cache@v4
+        with:
+          path: .ogcache
+          key: og-${{ github.run_id }}
+          restore-keys: og-
+      - name: Make share pages
+        run: |
+          cat > share.mjs <<'IMAGI_EOF'
+          import fs from 'fs';import path from 'path';import {execFileSync} from 'child_process';import crypto from 'crypto';
+          const SB=process.env.SB_URL||'https://adengohghrnfwqiqeeit.supabase.co';
+          const KEY='sb_publishable_BN4QEYSObzdQZtWbGBIi3Q_wEOQuZxW';
+          const SITE='https://imagi-ai2282.github.io';
+          const OUT='_site',CACHE='.ogcache',MAXNEW=300;const now=Date.now();
+          const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+          const clip=(s,n)=>{const a=[...String(s||'').replace(/\s+/g,' ').trim()];return a.length>n?a.slice(0,n-1).join('')+'…':a.join('')};
+          const imgUrl=a=>SB+'/storage/v1/object/public/images/'+String(a).split('/').map(encodeURIComponent).join('/');
+          async function rows(filter){let out=[],from=0;for(;;){const r=await fetch(`${SB}/rest/v1/docs?select=path,data&${filter}&order=path&offset=${from}&limit=1000`,{headers:{apikey:KEY}});if(!r.ok)throw new Error(filter+' '+r.status+' '+await r.text());const j=await r.json();out=out.concat(j);if(j.length<1000)break;from+=1000}return out}
+          const like=p=>'path=like.'+encodeURIComponent(p+'*');
+          // 1) サイトのファイルをコピー
+          fs.rmSync(OUT,{recursive:true,force:true});fs.mkdirSync(OUT);
+          const skip=new Set(['.git','.github','node_modules',CACHE,OUT,'share.mjs']);
+          for(const f of fs.readdirSync('.'))if(!skip.has(f))fs.cpSync(f,path.join(OUT,f),{recursive:true});
+          fs.writeFileSync(path.join(OUT,'.nojekyll'),'');
+          fs.writeFileSync(path.join(OUT,'404.html'),`<!doctype html><html lang="ja"><head><meta charset="utf-8"><title>Imagi</title><script>var m=location.pathname.match(/^\\/(s|e|c|p)\\/([^\\/]+)\\/?$/);location.replace(m?'/#/'+m[1]+'/'+m[2]:'/');</script></head><body><a href="/">Imagi</a></body></html>`);
+          // 2) データを読む
+          const [profs,stx,chx,eps,posts,cov]=await Promise.all([rows(like('profiles/')),rows(like('stidx/')),rows(like('chidx/')),rows(like('eps/')),rows(like('posts/')),rows('path=eq.site%2Fcovers')]);
+          const nick={};profs.forEach(r=>{nick[r.path.split('/')[1]]=r.data&&r.data.nick||''});
+          const covers={};((cov[0]&&cov[0].data&&cov[0].data.items)||[]).forEach(c=>{if(c&&c.id)covers[c.id]=c});
+          const items=[];const stories={};
+          stx.forEach(r=>{const own=r.path.split('/')[1];const it=r.data&&r.data.items||{};for(const id in it){const x=it[id];if(!x||x.wip||x.title==null)continue;const f=Array.isArray(x.images)&&x.images.find(i=>i&&i.asset);const a=f?f.asset:(x.cover&&covers[x.cover]?covers[x.cover].asset:null);stories[id]={...x,id,owner:own,asset:a};items.push({k:'s',id,title:x.title,desc:clip((x.catch||x.synopsis||'')+'　作：'+(nick[own]||''),120),asset:x.rating==='R18'?null:a})}});
+          eps.forEach(r=>{const id=r.path.split('/')[1];const e=r.data||{};if(e.status!=='public'||(e.pubAt&&e.pubAt>now))return;const st=stories[e.story];if(!st)return;const en=e.title||('第'+(e.no||'')+'話');items.push({k:'e',id,title:en+'｜'+st.title,desc:clip((st.catch||st.synopsis||'')+'　作：'+(nick[st.owner]||''),120),asset:st.rating==='R18'?null:(e.cov&&e.cov.asset)||st.asset})});
+          chx.forEach(r=>{const own=r.path.split('/')[1];const it=r.data&&r.data.items||{};for(const id in it){const c=it[id];if(!c||!c.name||(c.pubAt&&c.pubAt>now))continue;const f=Array.isArray(c.images)&&c.images.find(i=>i&&i.asset);items.push({k:'c',id,title:c.name,desc:clip([c.catch,c.age&&c.age+'歳',c.height&&c.height+'cm'].filter(Boolean).join(' ・ ')+'　作：'+(nick[own]||''),120),asset:f?f.asset:null})}});
+          posts.forEach(r=>{const id=r.path.split('/')[1];const p=r.data||{};if(!p.author||(p.pubAt&&p.pubAt>now))return;const f=Array.isArray(p.images)&&p.images.find(i=>i&&i.asset);const a=f?f.asset:p.asset;items.push({k:'p',id,title:p.title||'無題',desc:clip((p.desc||p.caption||'')+'　イラスト：'+(nick[p.author]||''),120),asset:p.sensitive||p.rating==='R18'?null:a})});
+          // 3) 共有画像（1200x630）を作る
+          fs.mkdirSync(CACHE,{recursive:true});fs.mkdirSync(path.join(OUT,'og'),{recursive:true});
+          const og={};let made=0;const assets=[...new Set(items.map(i=>i.asset).filter(Boolean))];
+          const tmp=fs.mkdtempSync('/tmp/og');
+          for(let k=0;k<assets.length;k+=4){await Promise.all(assets.slice(k,k+4).map(async a=>{const name=crypto.createHash('sha1').update(a).digest('hex').slice(0,20)+'.jpg';const cp=path.join(CACHE,name);if(!fs.existsSync(cp)){if(made>=MAXNEW)return;made++;try{const r=await fetch(imgUrl(a));if(!r.ok)return;const inp=path.join(tmp,name+'.src');fs.writeFileSync(inp,Buffer.from(await r.arrayBuffer()));const bg=path.join(tmp,name+'.bg.jpg');execFileSync('convert',[inp+'[0]','-auto-orient','-resize','1200x630^','-gravity','center','-extent','1200x630','-blur','0x20','-modulate','55',bg]);execFileSync('convert',[bg,'(',inp+'[0]','-auto-orient','-resize','1150x590',')','-gravity','center','-composite','-strip','-quality','84',cp])}catch(e){console.log('image failed',a,e.message);return}}fs.copyFileSync(cp,path.join(OUT,'og',name));og[a]=SITE+'/og/'+name}))}
+          // 4) 共有用ページ
+          let n=0;for(const it of items){const dir=path.join(OUT,it.k,it.id);fs.mkdirSync(dir,{recursive:true});const url=`${SITE}/${it.k}/${encodeURIComponent(it.id)}/`;const to=`/#/${it.k}/${encodeURIComponent(it.id)}`;const img=it.asset?(og[it.asset]||imgUrl(it.asset)):'';const big=!!(it.asset&&og[it.asset]);const t=esc(it.title),d=esc(it.desc);
+          fs.writeFileSync(path.join(dir,'index.html'),`<!doctype html><html lang="ja"><head><meta charset="utf-8"><title>${t}｜Imagi</title><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="description" content="${d}"><link rel="canonical" href="${url}"><meta property="og:type" content="article"><meta property="og:site_name" content="Imagi"><meta property="og:locale" content="ja_JP"><meta property="og:title" content="${t}"><meta property="og:description" content="${d}"><meta property="og:url" content="${url}">${img?`<meta property="og:image" content="${esc(img)}">${big?'<meta property="og:image:width" content="1200"><meta property="og:image:height" content="630">':''}`:''}<meta name="twitter:card" content="${img?'summary_large_image':'summary'}"><meta name="twitter:title" content="${t}"><meta name="twitter:description" content="${d}">${img?`<meta name="twitter:image" content="${esc(img)}">`:''}<script>location.replace(${JSON.stringify(to)})</script></head><body style="background:#14121c;color:#eee;font-family:sans-serif;padding:24px"><p><a href="${to}" style="color:#f7a8c8">${t}</a></p><p>Imagiで開いています…</p></body></html>`);n++}
+          console.log(`pages ${n}, og images ${Object.keys(og).length} (new ${made})`);
+
+          IMAGI_EOF
+          node share.mjs
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - id: deploy
+        uses: actions/deploy-pages@v4
